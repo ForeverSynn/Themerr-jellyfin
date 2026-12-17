@@ -1,3 +1,5 @@
+using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -80,6 +82,32 @@ namespace Jellyfin.Plugin.Themerr
             return Task.CompletedTask;
         }
 
+        /// <summary>
+        /// Jellyfin stores one trigger list for the task. The first interval trigger is the Themerr-managed one:
+        /// it is updated in place (keeping its position and max run time). Every other trigger the user added
+        /// in the scheduled tasks UI is kept. When there is no interval trigger, the managed one is added first.
+        /// </summary>
+        /// <param name="existing">The task's current triggers.</param>
+        /// <param name="updateInterval">The configured update interval, in minutes.</param>
+        /// <returns>The new trigger list.</returns>
+        internal static TaskTriggerInfo[] MergeTriggers(IReadOnlyList<TaskTriggerInfo> existing, int updateInterval)
+        {
+            var managed = ThemerrTasks.GetTriggers(updateInterval)[0];
+            var triggers = (existing ?? Array.Empty<TaskTriggerInfo>()).ToList();
+            var index = triggers.FindIndex(trigger => trigger?.Type == TaskTriggerInfoType.IntervalTrigger);
+            if (index < 0)
+            {
+                triggers.Insert(0, managed);
+            }
+            else
+            {
+                managed.MaxRuntimeTicks = triggers[index].MaxRuntimeTicks;
+                triggers[index] = managed;
+            }
+
+            return triggers.ToArray();
+        }
+
         private void OnPluginConfigurationChanged(object sender, BasePluginConfiguration configuration)
         {
             if (configuration is PluginConfiguration pluginConfiguration)
@@ -93,11 +121,7 @@ namespace Jellyfin.Plugin.Themerr
             var task = _taskManager.ScheduledTasks.FirstOrDefault(task => task.ScheduledTask is ThemerrTasks);
             if (task != null)
             {
-                // Jellyfin stores one trigger list for the task. Keep the first trigger Themerr-managed,
-                // and preserve any additional triggers the user added in the scheduled tasks UI.
-                task.Triggers = ThemerrTasks.GetTriggers(configuration.UpdateInterval)
-                    .Concat(task.Triggers.Skip(1))
-                    .ToArray();
+                task.Triggers = MergeTriggers(task.Triggers, configuration.UpdateInterval);
                 task.ReloadTriggerEvents();
             }
         }

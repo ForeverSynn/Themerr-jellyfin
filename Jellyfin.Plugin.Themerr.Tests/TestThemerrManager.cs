@@ -1793,6 +1793,66 @@ public class TestThemerrManager
         }
     }
 
+    [Fact]
+    [Trait("Category", "Unit")]
+    private async Task TestUpdateAllStopsWhenCancelled()
+    {
+        var seedRepository = CreateThemerrRepository();
+        seedRepository.MigrateUp();
+        var repository = ReopenThemerrRepository(seedRepository);
+        var firstItem = CreateMovie("update-all-cancel-first");
+        firstItem.Path = Path.Combine(CreateTempDirectory(), "Update All Cancel First (1970).mp4");
+        var secondItem = CreateMovie("update-all-cancel-second");
+        secondItem.Path = Path.Combine(CreateTempDirectory(), "Update All Cancel Second (1970).mp4");
+        var firstLink = ThemerrManager.CreateThemerrDbLink("update-all-cancel-first", "movies");
+        var requested = new List<string>();
+        using var cts = new CancellationTokenSource();
+        var httpClient = CreateThemerrDbHttpClient(
+            sendAsync: (request, _) =>
+            {
+                var url = request.RequestUri?.ToString() ?? string.Empty;
+                requested.Add(url);
+                if (url == firstLink)
+                {
+                    // The scheduled task is cancelled (e.g. its max run time passed) while the first item runs.
+                    cts.Cancel();
+                }
+
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+            });
+        var manager = CreateThemerrManager(
+            repository,
+            new List<BaseItem> { firstItem, secondItem },
+            CreateMockYoutubeClientWrapper(),
+            httpClient,
+            themeSongProvider: _ => new List<BaseItem>());
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => manager.UpdateAll(null, cts.Token));
+
+        Assert.Equal(new[] { firstLink }, requested);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    private async Task TestUpdateAllReportsCompleteProgress()
+    {
+        var seedRepository = CreateThemerrRepository();
+        seedRepository.MigrateUp();
+        var repository = ReopenThemerrRepository(seedRepository);
+        var item = CreateMovie("update-all-progress");
+        item.Path = Path.Combine(CreateTempDirectory(), "Update All Progress (1970).mp4");
+        var manager = CreateThemerrManager(
+            repository,
+            new List<BaseItem> { item },
+            CreateMockYoutubeClientWrapper(),
+            CreateThemerrDbHttpClient(sendAsync: (_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound))),
+            themeSongProvider: _ => new List<BaseItem>());
+        var reported = new List<double>();
+
+        await manager.UpdateAll(new SynchronousProgress(reported.Add), CancellationToken.None);
+
+        Assert.Equal(100d, reported[^1]);
+    }
+
     [Theory]
     [Trait("Category", "Unit")]
     [MemberData(nameof(FixtureJellyfinServer.MockItemsData), MemberType = typeof(FixtureJellyfinServer))]
@@ -2700,6 +2760,18 @@ public class TestThemerrManager
         manager.StartInitialMigrationUpdate();
         var syncedItems = await manager.SyncLibraryItems();
         Assert.Empty(syncedItems);
+    }
+
+    private sealed class SynchronousProgress : IProgress<double>
+    {
+        private readonly Action<double> _report;
+
+        public SynchronousProgress(Action<double> report)
+        {
+            _report = report;
+        }
+
+        public void Report(double value) => _report(value);
     }
 
     private sealed class FakeThemerrDbHandler : HttpMessageHandler
