@@ -193,6 +193,58 @@ public class TestThemerrStartupService
 
     [Fact]
     [Trait("Category", "Unit")]
+    public async Task TestStartKeepsUserTriggerWhenThereIsNoIntervalTrigger()
+    {
+        var userDailyTrigger = new TaskTriggerInfo
+        {
+            Type = TaskTriggerInfoType.DailyTrigger,
+            TimeOfDayTicks = TimeSpan.FromHours(2.5).Ticks,
+            MaxRuntimeTicks = TimeSpan.FromMinutes(60).Ticks,
+        };
+
+        var triggers = await StartWithTriggers(45, userDailyTrigger);
+
+        Assert.Collection(
+            triggers,
+            trigger =>
+            {
+                Assert.Equal(TaskTriggerInfoType.IntervalTrigger, trigger.Type);
+                Assert.Equal(TimeSpan.FromMinutes(45).Ticks, trigger.IntervalTicks);
+            },
+            trigger => Assert.Same(userDailyTrigger, trigger));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task TestStartUpdatesIntervalTriggerInPlaceAndKeepsItsMaxRuntime()
+    {
+        var userDailyTrigger = new TaskTriggerInfo
+        {
+            Type = TaskTriggerInfoType.DailyTrigger,
+            TimeOfDayTicks = TimeSpan.FromHours(1).Ticks,
+        };
+        var intervalTrigger = new TaskTriggerInfo
+        {
+            Type = TaskTriggerInfoType.IntervalTrigger,
+            IntervalTicks = TimeSpan.FromMinutes(15).Ticks,
+            MaxRuntimeTicks = TimeSpan.FromMinutes(60).Ticks,
+        };
+
+        var triggers = await StartWithTriggers(45, userDailyTrigger, intervalTrigger);
+
+        Assert.Collection(
+            triggers,
+            trigger => Assert.Same(userDailyTrigger, trigger),
+            trigger =>
+            {
+                Assert.Equal(TaskTriggerInfoType.IntervalTrigger, trigger.Type);
+                Assert.Equal(TimeSpan.FromMinutes(45).Ticks, trigger.IntervalTicks);
+                Assert.Equal(TimeSpan.FromMinutes(60).Ticks, trigger.MaxRuntimeTicks);
+            });
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
     public async Task TestStartWithPluginWithoutConfigurationDoesNotUpdateScheduledTaskTrigger()
     {
         Mock<IApplicationPaths> mockApplicationPaths = TestHelper.GetMockApplicationPaths();
@@ -298,5 +350,46 @@ public class TestThemerrStartupService
             .GetProperty(nameof(ThemerrPlugin.Instance), BindingFlags.Public | BindingFlags.Static)
             ?.GetSetMethod(nonPublic: true)
             ?.Invoke(null, new object?[] { null });
+    }
+
+    private static async Task<IReadOnlyList<TaskTriggerInfo>> StartWithTriggers(int updateInterval, params TaskTriggerInfo[] triggers)
+    {
+        Mock<IApplicationPaths> mockApplicationPaths = TestHelper.GetMockApplicationPaths();
+        Mock<ILibraryManager> mockLibraryManager = new();
+        Mock<ILoggerFactory> mockLoggerFactory = new();
+        Mock<IXmlSerializer> mockXmlSerializer = new();
+        Mock<ITaskManager> mockTaskManager = new();
+        Mock<IScheduledTaskWorker> mockTaskWorker = new();
+
+        mockLoggerFactory
+            .Setup(x => x.CreateLogger(It.IsAny<string>()))
+            .Returns(new Mock<ILogger>().Object);
+
+        _ = new ThemerrPlugin(mockApplicationPaths.Object, mockXmlSerializer.Object);
+        ThemerrPlugin.Instance.UpdateConfiguration(new Configuration.PluginConfiguration
+        {
+            UpdateInterval = updateInterval,
+        });
+
+        var themerrTasks = new ScheduledTasks.ThemerrTasks(
+            mockApplicationPaths.Object,
+            mockLibraryManager.Object,
+            Mock.Of<ILogger<ScheduledTasks.ThemerrTasks>>(),
+            mockLoggerFactory.Object);
+
+        mockTaskWorker.Setup(x => x.ScheduledTask).Returns(themerrTasks);
+        mockTaskWorker.SetupProperty(x => x.Triggers, triggers);
+        mockTaskManager.Setup(x => x.ScheduledTasks).Returns(new[] { mockTaskWorker.Object });
+
+        var service = new ThemerrStartupService(
+            mockApplicationPaths.Object,
+            mockLibraryManager.Object,
+            mockLoggerFactory.Object,
+            mockTaskManager.Object);
+
+        await service.StartAsync(CancellationToken.None);
+        var result = mockTaskWorker.Object.Triggers;
+        await service.StopAsync(CancellationToken.None);
+        return result;
     }
 }

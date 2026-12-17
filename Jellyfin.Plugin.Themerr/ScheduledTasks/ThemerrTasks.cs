@@ -86,7 +86,7 @@ namespace Jellyfin.Plugin.Themerr.ScheduledTasks
         public async Task ExecuteAsync(IProgress<double> progress, CancellationToken cancellationToken)
         {
             _logger.LogInformation("Starting plugin, Downloading supported Theme Songs...");
-            await _themerrManager.UpdateAll();
+            await _themerrManager.UpdateAll(progress, cancellationToken).ConfigureAwait(false);
             _logger.LogInformation("All theme songs downloaded");
         }
 

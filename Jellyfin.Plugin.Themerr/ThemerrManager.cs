@@ -264,15 +264,30 @@ namespace Jellyfin.Plugin.Themerr
         /// Enumerate through all supported items in the library and downloads their theme songs as required.
         /// </summary>
         /// <returns>A <see cref="Task"/> representing the asynchronous operation.</returns>
-        public async Task UpdateAll()
+        public Task UpdateAll()
+        {
+            return UpdateAll(null, CancellationToken.None);
+        }
+
+        /// <summary>
+        /// Enumerate through all supported items in the library and downloads their theme songs as required.
+        /// Stops between items once <paramref name="cancellationToken"/> is cancelled (for example when the
+        /// scheduled task is cancelled or reaches its max run time).
+        /// </summary>
+        /// <param name="progress">Receives the percentage of library items processed; may be null.</param>
+        /// <param name="cancellationToken">The cancellation token.</param>
+        /// <returns>A <see cref="Task"/> representing the asynchronous operation.</returns>
+        public async Task UpdateAll(IProgress<double> progress, CancellationToken cancellationToken)
         {
             if (TryGetOrStartInitialMigrationUpdateTask(out var initialUpdateTask))
             {
-                await initialUpdateTask.ConfigureAwait(false);
+                // The first update after a migration is shared by every caller and keeps running on its own.
+                await initialUpdateTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+                progress?.Report(100);
                 return;
             }
 
-            await UpdateAllCore().ConfigureAwait(false);
+            await UpdateAllCore(progress, cancellationToken).ConfigureAwait(false);
         }
 
         /// <summary>
@@ -317,7 +332,18 @@ namespace Jellyfin.Plugin.Themerr
         /// </summary>
         /// <param name="item">The Jellyfin media object.</param>
         /// <returns>The synchronized sqlite row when the item is supported; otherwise, null.</returns>
-        public async Task<ThemerrMediaItem> SyncLibraryItem(BaseItem item)
+        public Task<ThemerrMediaItem> SyncLibraryItem(BaseItem item)
+        {
+            return SyncLibraryItem(item, CancellationToken.None);
+        }
+
+        /// <summary>
+        /// Synchronizes one supported TMDB-backed library item into sqlite.
+        /// </summary>
+        /// <param name="item">The Jellyfin media object.</param>
+        /// <param name="cancellationToken">Cancels the ThemerrDB lookup.</param>
+        /// <returns>The synchronized sqlite row when the item is supported; otherwise, null.</returns>
+        public async Task<ThemerrMediaItem> SyncLibraryItem(BaseItem item, CancellationToken cancellationToken)
         {
             var dbType = ThemerrDbType.Get(item);
             if (string.IsNullOrEmpty(dbType) || string.IsNullOrEmpty(GetTmdbId(item)))
@@ -330,7 +356,7 @@ namespace Jellyfin.Plugin.Themerr
             MigrateLegacyThemerrData(item, themePath, existingData);
 
             existingData = _themerrRepository.Get(item, themePath);
-            var availability = await GetThemerrDbAvailability(item, dbType, existingData).ConfigureAwait(false);
+            var availability = await GetThemerrDbAvailability(item, dbType, existingData, cancellationToken).ConfigureAwait(false);
 
             return SaveTrackedItem(
                 item,
@@ -357,6 +383,17 @@ namespace Jellyfin.Plugin.Themerr
         /// <returns>A task that represents the asynchronous theme processing operation.</returns>
         public async Task ProcessItemTheme(BaseItem item)
         {
+            await ProcessItemTheme(item, CancellationToken.None).ConfigureAwait(false);
+        }
+
+        /// <summary>
+        /// Download the theme song for a media item if it doesn't already exist.
+        /// </summary>
+        /// <param name="item">The Jellyfin media object.</param>
+        /// <param name="cancellationToken">Cancels the ThemerrDB lookup.</param>
+        /// <returns>A task that represents the asynchronous theme processing operation.</returns>
+        public async Task ProcessItemTheme(BaseItem item, CancellationToken cancellationToken)
+        {
             var dbType = ThemerrDbType.Get(item);
 
             if (string.IsNullOrEmpty(dbType))
@@ -371,14 +408,14 @@ namespace Jellyfin.Plugin.Themerr
 
             if (!ContinueDownload(item, themePath))
             {
-                await SyncLibraryItem(item).ConfigureAwait(false);
+                await SyncLibraryItem(item, cancellationToken).ConfigureAwait(false);
                 return;
             }
 
             var existingYoutubeThemeUrl = existingThemerrData?.YoutubeThemeUrl;
             var hasCurrentThemeHash = HasCurrentThemeHash(existingThemerrData);
 
-            var availability = await GetThemerrDbAvailability(item, dbType, existingThemerrData).ConfigureAwait(false);
+            var availability = await GetThemerrDbAvailability(item, dbType, existingThemerrData, cancellationToken).ConfigureAwait(false);
             var youtubeThemeUrl = availability.YoutubeThemeUrl;
             var existingThemePath = GetExistingThemePath(item, themePath);
 
@@ -772,19 +809,27 @@ namespace Jellyfin.Plugin.Themerr
             }
         }
 
-        private async Task UpdateAllCore()
+        private async Task UpdateAllCore(IProgress<double> progress = null, CancellationToken cancellationToken = default)
         {
-            foreach (var item in GetTmdbItemsFromLibrary())
+            var items = GetTmdbItemsFromLibrary().ToList();
+            for (var i = 0; i < items.Count; i++)
             {
+                cancellationToken.ThrowIfCancellationRequested();
+                var item = items[i];
                 try
                 {
-                    await ProcessItemTheme(item).ConfigureAwait(false);
+                    await ProcessItemTheme(item, cancellationToken).ConfigureAwait(false);
                 }
                 catch (Exception e) when (e is not OperationCanceledException)
                 {
                     _logger?.LogError(e, "Failed to update the theme song for {ItemName}; continuing with the next item", item.Name);
                 }
+
+                progress?.Report(100.0 * (i + 1) / items.Count);
             }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            progress?.Report(100);
         }
 
         private bool TryGetOrStartInitialMigrationUpdateTask(out Task initialUpdateTask)
@@ -886,11 +931,14 @@ namespace Jellyfin.Plugin.Themerr
         /// <param name="themerrDbUrl">The themerr database url.</param>
         /// <param name="item">The Jellyfin media object.</param>
         /// <returns>The lookup result.</returns>
-        private async Task<ThemerrDbLookup> LookupYoutubeThemeUrl(string themerrDbUrl, BaseItem item)
+        private async Task<ThemerrDbLookup> LookupYoutubeThemeUrl(
+            string themerrDbUrl,
+            BaseItem item,
+            CancellationToken cancellationToken = default)
         {
             try
             {
-                using var response = await _httpClient.GetAsync(themerrDbUrl).ConfigureAwait(false);
+                using var response = await _httpClient.GetAsync(themerrDbUrl, cancellationToken).ConfigureAwait(false);
 
                 if (response.StatusCode == HttpStatusCode.NotFound)
                 {
@@ -910,8 +958,12 @@ namespace Jellyfin.Plugin.Themerr
                     return ThemerrDbLookup.Failed;
                 }
 
-                var jsonString = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+                var jsonString = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
                 return ThemerrDbLookup.Found(GetYoutubeThemeUrlFromJson(jsonString) ?? string.Empty);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
             }
             catch (Exception e) when (e is JsonException || e is InvalidCastException || e is FormatException)
             {
@@ -931,7 +983,8 @@ namespace Jellyfin.Plugin.Themerr
         private async Task<ThemerrDbAvailability> GetThemerrDbAvailability(
             BaseItem item,
             string dbType,
-            ThemerrMediaItem existingData)
+            ThemerrMediaItem existingData,
+            CancellationToken cancellationToken = default)
         {
             var checkedUtc = existingData?.InThemerrDbCheckedUtc;
             if (checkedUtc.HasValue && DateTime.UtcNow - checkedUtc.Value <= ThemerrDbCacheDuration)
@@ -956,7 +1009,7 @@ namespace Jellyfin.Plugin.Themerr
             }
 
             var themerrDbUrl = CreateThemerrDbLink(tmdbId, dbType);
-            var lookup = await LookupYoutubeThemeUrl(themerrDbUrl, item).ConfigureAwait(false);
+            var lookup = await LookupYoutubeThemeUrl(themerrDbUrl, item, cancellationToken).ConfigureAwait(false);
             if (!lookup.Succeeded)
             {
                 // keep the stored availability and its old check time, so the next run retries
