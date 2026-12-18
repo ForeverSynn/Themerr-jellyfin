@@ -1,3 +1,4 @@
+---
 # lsheardo: secret scan on every pull request and push to the working branch.
 name: gitleaks
 
@@ -21,4 +22,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: gitleaks (full history)
-        run: docker run --rm -v "$PWD":/src:ro -w /src zricethezav/gitleaks:v8.30.1 git . --redact --no-banner --exit-code 1
+        run: >-
+          docker run --rm -v "$PWD":/src:ro -w /src
+          zricethezav/gitleaks:v8.30.1
+          git . --redact --no-banner --exit-code 1
