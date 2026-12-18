@@ -1,0 +1,24 @@
+# lsheardo: secret scan on every pull request and push to the working branch.
+name: gitleaks
+
+on:
+  pull_request:
+  push:
+    branches: ['master']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  gitleaks:
+    name: gitleaks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: gitleaks (full history)
+        run: docker run --rm -v "$PWD":/src:ro -w /src zricethezav/gitleaks:v8.30.1 git . --redact --no-banner --exit-code 1
